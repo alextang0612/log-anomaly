@@ -1,42 +1,68 @@
 #!/usr/bin/env python3
 """
-The three baselines your model has to beat. All scored by the same harness on
-the same chronological split.
+The baselines your model has to beat. All scored by the same harness on the
+same chronological split, on whichever dataset you point it at.
 
-  1. LENGTH ONLY      one integer threshold, fit on train
-  2. RULES            template-presence rules, the kind an ops team writes
-  3. TF-IDF + LR      bag-of-templates with logistic regression
+  1. LENGTH ONLY      one threshold AND one direction, both fit on train
+  2a. NAIVE KEYWORD   flag any template containing 'error'/'exception'
+  2b. RULES           marker templates derived from train
+  2c. RULES v2        markers + length, i.e. what the frontier prompt was told
+  3. TF-IDF + LR      bag of templates with logistic regression
 
-Read this before you look at the numbers:
+WHY THE DIRECTION OF THE LENGTH RULE IS FITTED, NOT ASSUMED
+-----------------------------------------------------------
+On HDFS, anomalies are SHORT: no normal block has fewer than 13 events, while a
+quarter of anomalies have 4 or fewer. A truncated lifecycle means a broken block.
 
-TF-IDF + LR IS EXPECTED TO BE STRONG. That is not a disappointment, it is the
-point. It is the real bar -- not the frontier model. If your transformer cannot
-beat a 1990s technique on this data, you need to know that in week 9, not
-week 15.
+On BGL, anomalies are LONG: median 186 events against 16 for normal windows,
+because a failure produces a burst of messages.
 
-The LENGTH baseline exists because the week-1 EDA found something the roadmap
-did not anticipate: no normal block has fewer than 13 events, while a quarter of
-anomalies have 4 or fewer. Length alone is a strong signal here. If you skip
-this baseline you will not know how much of any later F1 is just length wearing
-a costume.
+An earlier version hardcoded "flag short" from the HDFS finding. Run on BGL it
+searched the wrong direction entirely and settled on "flag length < 84744",
+which flags everything -- precision 0.1074, recall 1.0000, a baseline that had
+simply learned to say yes. Both the threshold and the direction are now fit on
+train.
 
-Threshold / rule selection happens on TRAIN and VAL only. Test is reported once.
+WHY MARKER TEMPLATES ARE DERIVED, NOT HARDCODED
+-----------------------------------------------
+Template IDs are meaningless across datasets, and hand-picking them from an EDA
+run over the WHOLE dataset leaks evaluation data into the baseline. Markers are
+now derived from the training split only: templates that appear in at least
+MIN_ANOM_RATE of anomalous training sequences and at most MAX_NORM_RATE of
+normal ones.
+
+Pass --rules hdfs to use the original hand-picked HDFS set instead, which
+reproduces the numbers published in docs/week2-findings.md.
 
 Usage:
-    python scripts/baselines.py                 # evaluate on val (default)
-    python scripts/baselines.py --eval test     # once, at the end
-    python scripts/baselines.py --ngram 2       # does ORDER beat PRESENCE?
+    python scripts/baselines.py                                   # HDFS
+    python scripts/baselines.py --splits data/bgl_splits \\
+        --templates data/bgl_processed/templates.csv              # BGL
+    python scripts/baselines.py --eval test                       # once, at the end
+    python scripts/baselines.py --ngram 2                         # order vs presence
 """
 
 import argparse
 import csv
 import os
 import sys
+from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from evaluate import report, table  # noqa: E402
 
-csv.field_size_limit(10_000_000)
+csv.field_size_limit(100_000_000)
+
+# Derivation thresholds for marker templates (applied to TRAIN only).
+MIN_ANOM_RATE = 0.05    # must appear in >= 5% of anomalous training sequences
+MAX_NORM_RATE = 0.01    # must appear in <= 1% of normal ones
+MAX_MARKERS = 25
+
+# The original hand-picked HDFS set, kept so published numbers reproduce.
+HDFS_RULE_TEMPLATES = {25, 14, 26, 19, 11}
+# HDFS lifecycle template IDs, used only by --rules hdfs.
+HDFS_T_RECEIVED, HDFS_T_ADDSTORED = 4, 5
+HDFS_T_DELETING, HDFS_T_NS_DELETE = 16, 24
 
 
 def load(path):
@@ -48,39 +74,67 @@ def load(path):
     return rows, y, seqs, lens
 
 
+def f1_of(y, pred):
+    tp = sum(1 for t, p in zip(y, pred) if t == 1 and p == 1)
+    fp = sum(1 for t, p in zip(y, pred) if t == 0 and p == 1)
+    fn = sum(1 for t, p in zip(y, pred) if t == 1 and p == 0)
+    if tp == 0:
+        return 0.0
+    pr, rc = tp / (tp + fp), tp / (tp + fn)
+    return 2 * pr * rc / (pr + rc)
+
+
 # ---------------------------------------------------------------- baseline 1
 def fit_length_rule(y, lens):
-    """Pick the length threshold that maximises F1 ON TRAIN. Flags short blocks."""
-    best = (0.0, 0)
-    for thr in range(1, max(lens) + 1):
-        pred = [1 if L < thr else 0 for L in lens]
-        tp = sum(1 for t, p in zip(y, pred) if t == 1 and p == 1)
-        fp = sum(1 for t, p in zip(y, pred) if t == 0 and p == 1)
-        fn = sum(1 for t, p in zip(y, pred) if t == 1 and p == 0)
-        if tp == 0:
-            continue
-        pr, rc = tp / (tp + fp), tp / (tp + fn)
-        f1 = 2 * pr * rc / (pr + rc)
-        if f1 > best[0]:
-            best = (f1, thr)
-    return best[1]
+    """Return (threshold, direction) maximising F1 on TRAIN.
+
+    direction 'lt' flags len < threshold, 'gt' flags len > threshold.
+    Candidate thresholds are the observed lengths, so the search is exact
+    rather than a grid guess.
+    """
+    cands = sorted(set(lens))
+    if len(cands) > 2000:                     # keep it quick on wide ranges
+        step = len(cands) // 2000
+        cands = cands[::step]
+    best = (0.0, cands[0] if cands else 0, "lt")
+    for thr in cands:
+        for direction in ("lt", "gt"):
+            pred = length_predict(lens, thr, direction)
+            f = f1_of(y, pred)
+            if f > best[0]:
+                best = (f, thr, direction)
+    return best[1], best[2]
 
 
-# ---------------------------------------------------------------- baseline 2
-# Template IDs chosen from the week-1 EDA, not from intuition. Each appears in
-# <0.5% of normal blocks. See docs/week1-findings.md section 3.2.
-#
-# Deliberately EXCLUDED: template 27 ("Got exception while serving"). It looks
-# like an error and fires 356,207 times, but appears in 22.6% of normal blocks
-# vs 18.9% of anomalous ones. A naive keyword rule on "exception" would include
-# it and wreck precision. That contrast is worth reporting.
-RULE_TEMPLATES = {
-    25,  # Unexpected error trying to delete block -- 30.4% anom / 0.04% norm
-    14,  # writeBlock received exception        -- 19.6% anom / 0.00% norm
-    26,  # addStoredBlock ... does not belong to any file -- 7.4% / 0.00%
-    19,  # Redundant addStoredBlock request     --  5.8% anom / 0.00% norm
-    11,  # ask to replicate (replication chain) -- 20.3% anom / 0.32% norm
-}
+def length_predict(lens, thr, direction):
+    if direction == "lt":
+        return [1 if L < thr else 0 for L in lens]
+    return [1 if L > thr else 0 for L in lens]
+
+
+# --------------------------------------------------------------- baseline 2b
+def derive_rule_templates(y, seqs):
+    """Marker templates, derived from TRAIN only.
+
+    A template qualifies if it is common enough among anomalies to be useful
+    and rare enough among normals to be precise.
+    """
+    n_anom = sum(y) or 1
+    n_norm = (len(y) - sum(y)) or 1
+    pa, pn = defaultdict(int), defaultdict(int)
+    for lab, s in zip(y, seqs):
+        for t in set(s.split()):
+            if lab:
+                pa[t] += 1
+            else:
+                pn[t] += 1
+    scored = []
+    for t in set(pa) | set(pn):
+        ra, rn = pa[t] / n_anom, pn[t] / n_norm
+        if ra >= MIN_ANOM_RATE and rn <= MAX_NORM_RATE:
+            scored.append((ra - rn, int(t), ra, rn))
+    scored.sort(key=lambda r: -r[0])
+    return [(t, ra, rn) for _, t, ra, rn in scored[:MAX_MARKERS]]
 
 
 def rules_predict(seqs, templates):
@@ -91,72 +145,49 @@ def rules_predict(seqs, templates):
     return out
 
 
-# --------------------------------------------------------------------------
-# Rules v2 -- FAIRNESS FIX.
-#
-# The frontier-model prompt was given marker templates PLUS the length rule,
-# truncation, and the post-delete lifecycle violation. The v1 rules baseline
-# was given only the marker templates. Comparing them was unfair to the rules.
-#
-# v2 gives the rules baseline exactly the signal set the prompt has, so the
-# comparison measures the APPROACH rather than who was told more.
-#
-# Template IDs below are from the 31-template parse (sim_th=0.85, grouped
-# exceptions). If you re-parse, re-check them.
-# --------------------------------------------------------------------------
-T_RECEIVED_BLOCK = 4     # Received block <BLK> of size <NUM> from <IP>
-T_ADDSTORED = 5          # addStoredBlock: blockMap updated
-T_DELETING = 16          # Deleting block <BLK> file <PATH>
-T_NS_DELETE = 24         # NameSystem.delete: added to invalidSet
-T_TIMEOUT = 30           # PendingReplicationMonitor timed out
-T_TRANSFER = 12          # Starting thread to transfer block
-
-MIN_NORMAL_LENGTH = 13   # no normal block in TRAIN has fewer than this
-
-
-def rules_v2_predict(seqs, templates):
-    """Marker templates + length + truncation + lifecycle-order violation."""
-    out = []
-    extended = set(templates) | {T_TIMEOUT, T_TRANSFER}
-    for s in seqs:
-        seq = [int(x) for x in s.split()] if s else []
-        ids = set(seq)
-
-        if ids & extended:                       # any marker template
-            out.append(1); continue
-        if len(seq) < MIN_NORMAL_LENGTH:         # definitively short
-            out.append(1); continue
-        if not (ids & {T_RECEIVED_BLOCK, T_ADDSTORED}):   # never completed
-            out.append(1); continue
-
-        # lifecycle violation: block re-registered AFTER being deleted
-        first_delete = next((i for i, t in enumerate(seq)
-                             if t in (T_NS_DELETE, T_DELETING)), None)
-        if first_delete is not None and any(
-                t == T_ADDSTORED for t in seq[first_delete:]):
-            out.append(1); continue
-
-        out.append(0)
-    return out
-
-
 def naive_keyword_predict(seqs, tmpl_text):
-    """The rule an ops team writes on day one: flag anything with 'exception'
-    or 'error' in it. Included to show why evidence beats intuition."""
     bad = {t for t, txt in tmpl_text.items()
            if "exception" in txt.lower() or "error" in txt.lower()}
     return rules_predict(seqs, bad), bad
+
+
+# --------------------------------------------------------------- baseline 2c
+def rules_v2_predict(seqs, lens, templates, thr, direction, hdfs_lifecycle=False):
+    """Markers + the fitted length rule, i.e. the signal set the frontier
+    prompt was given. With hdfs_lifecycle, also the HDFS-specific checks
+    (never completed; re-registered after deletion)."""
+    out = []
+    for s, L in zip(seqs, lens):
+        seq = [int(x) for x in s.split()] if s else []
+        ids = set(seq)
+
+        if ids & templates:
+            out.append(1); continue
+        if (L < thr) if direction == "lt" else (L > thr):
+            out.append(1); continue
+
+        if hdfs_lifecycle:
+            if not (ids & {HDFS_T_RECEIVED, HDFS_T_ADDSTORED}):
+                out.append(1); continue
+            first_del = next((i for i, t in enumerate(seq)
+                              if t in (HDFS_T_NS_DELETE, HDFS_T_DELETING)), None)
+            if first_del is not None and HDFS_T_ADDSTORED in seq[first_del:]:
+                out.append(1); continue
+
+        out.append(0)
+    return out
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--splits", default="data/splits")
     ap.add_argument("--templates", default="data/processed/templates.csv")
-    ap.add_argument("--eval", default="val", choices=["val", "test"],
-                    help="which split to score on. Use test ONCE, at the end.")
-    ap.add_argument("--ngram", type=int, default=1,
-                    help="1 = bag of templates (presence). 2 = include adjacent "
-                         "pairs, a cheap first probe at whether ORDER helps.")
+    ap.add_argument("--eval", default="val", choices=["val", "test"])
+    ap.add_argument("--ngram", type=int, default=1)
+    ap.add_argument("--rules", default="auto", choices=["auto", "hdfs"],
+                    help="auto = derive markers from train (works on any "
+                         "dataset). hdfs = the original hand-picked set, which "
+                         "reproduces docs/week2-findings.md.")
     args = ap.parse_args()
 
     tr_path = os.path.join(args.splits, "train.csv")
@@ -178,46 +209,71 @@ def main() -> int:
     print("=" * 78)
     print(f"BASELINES   fit on train ({len(ytr):,})   scored on "
           f"{args.eval} ({len(yev):,})")
+    print(f"  anomaly rate: train {100*sum(ytr)/max(len(ytr),1):.2f}%  "
+          f"{args.eval} {100*sum(yev)/max(len(yev),1):.2f}%")
     if args.eval == "test":
         print("  *** scoring on TEST -- this should happen once, at the end ***")
     print("=" * 78)
 
+    # ---- fitted length rule -------------------------------------------
+    thr, direction = fit_length_rule(ytr, ltr)
+    arrow = "<" if direction == "lt" else ">"
+    print(f"\n  fitted on train: flag length {arrow} {thr:,}")
+    print("    (both threshold and DIRECTION are fit -- HDFS anomalies are "
+          "short, BGL's are long)")
+
+    # ---- markers -------------------------------------------------------
+    if args.rules == "hdfs":
+        markers = HDFS_RULE_TEMPLATES
+        print(f"\n  marker templates: hand-picked HDFS set {sorted(markers)}")
+    else:
+        derived = derive_rule_templates(ytr, str_)
+        markers = {t for t, _, _ in derived}
+        print(f"\n  marker templates derived from train "
+              f"(>={100*MIN_ANOM_RATE:.0f}% of anomalies, "
+              f"<={100*MAX_NORM_RATE:.0f}% of normals): {len(markers)} found")
+        for t, ra, rn in derived[:8]:
+            print(f"    [{t:>4}] {100*ra:5.1f}% anom / {100*rn:5.2f}% norm   "
+                  f"{tmpl_text.get(t, '?')[:52]}")
+        if len(derived) > 8:
+            print(f"    ... and {len(derived)-8} more")
+        if not markers:
+            print("    !! none qualified -- no single template separates the "
+                  "classes.\n       That itself is a finding: the signal is in "
+                  "combinations.")
+
     results = []
 
-    # 1. length only
-    thr = fit_length_rule(ytr, ltr)
-    results.append(("Length only (len < %d)" % thr,
-                    report(f"1. LENGTH ONLY  (flag length < {thr}, fit on train)",
-                           yev, [1 if L < thr else 0 for L in lev],
-                           notes="no model, no features, one integer")))
+    results.append((f"Length only (len {arrow} {thr:,})",
+                    report(f"1. LENGTH ONLY  (flag length {arrow} {thr:,}, fit on train)",
+                           yev, length_predict(lev, thr, direction),
+                           notes="no model, no features, one threshold and one "
+                                 "direction")))
 
-    # 2a. the naive version, for contrast
-    naive_pred, bad = naive_keyword_predict(sev, tmpl_text)
     if tmpl_text:
+        naive_pred, bad = naive_keyword_predict(sev, tmpl_text)
         results.append(("Naive keyword (error|exception)",
                         report("2a. NAIVE KEYWORD RULE  (any template containing "
                                "'error'/'exception')",
                                yev, naive_pred,
-                               notes=f"{len(bad)} templates matched; this is the "
-                                     "intuitive rule, and it includes the false "
-                                     "friend (template 27)")))
+                               notes=f"{len(bad)} templates matched; the "
+                                     "intuitive rule, built on vocabulary "
+                                     "rather than evidence")))
 
-    # 2b. the evidence-based version
-    results.append(("Rules (EDA-derived templates)",
-                    report("2b. EVIDENCE-BASED RULES  (templates "
-                           f"{sorted(RULE_TEMPLATES)})",
-                           yev, rules_predict(sev, RULE_TEMPLATES),
-                           notes="same idea, but chosen from measured class rates")))
+    results.append((f"Rules ({args.rules}-derived markers)",
+                    report(f"2b. MARKER TEMPLATES  ({len(markers)} templates, "
+                           f"{args.rules})",
+                           yev, rules_predict(sev, markers),
+                           notes="presence of any high-precision marker")))
 
-    # 2c. rules with the SAME signals the frontier prompt was given
-    results.append(("Rules v2 (prompt-equivalent signals)",
-                    report("2c. RULES v2  (markers + length + truncation + "
-                           "lifecycle order)",
-                           yev, rules_v2_predict(sev, RULE_TEMPLATES),
-                           notes="given exactly what the frontier prompt was "
-                                 "told -- this is the fair comparison")))
+    results.append(("Rules v2 (markers + length)",
+                    report("2c. RULES v2  (markers + fitted length"
+                           + (" + HDFS lifecycle)" if args.rules == "hdfs" else ")"),
+                           yev, rules_v2_predict(sev, lev, markers, thr, direction,
+                                                 hdfs_lifecycle=(args.rules == "hdfs")),
+                           notes="the signal set the frontier prompt was given "
+                                 "-- the fair comparison")))
 
-    # 3. TF-IDF + logistic regression
     try:
         from sklearn.feature_extraction.text import TfidfVectorizer
         from sklearn.linear_model import LogisticRegression
@@ -230,32 +286,24 @@ def main() -> int:
                           ngram_range=(1, args.ngram))
     Xtr = vec.fit_transform(str_)
     Xev = vec.transform(sev)
-
     clf = LogisticRegression(max_iter=2000, class_weight="balanced")
     clf.fit(Xtr, ytr)
     score = clf.predict_proba(Xev)[:, 1]
 
     label = "TF-IDF + LR" + (f" ({args.ngram}-gram)" if args.ngram > 1 else " (bag)")
     results.append((label,
-                    report(f"3. {label.upper()}  "
-                           f"[{Xtr.shape[1]} features, class_weight=balanced]",
+                    report(f"3. {label.upper()}  [{Xtr.shape[1]} features, "
+                           "class_weight=balanced]",
                            yev, clf.predict(Xev), score,
                            notes="this is the real bar")))
 
     table(results)
 
-    print("  GATE 1 checklist:")
-    print("    [x] chronological split, verified non-overlapping")
-    print("    [x] harness reports precision / recall / F1 / PR-AUC, never accuracy")
-    print("    [x] baselines recorded on an untouched split")
-    print()
-    print("  Record the best F1 above. That number, not the frontier model's,")
-    print("  is what week 9 has to beat.")
+    print("  Record the best F1 above. That number is what week 9 has to beat.")
     if args.ngram == 1:
-        print()
         print("  Next: rerun with --ngram 2. If bigrams barely help, ORDER adds")
         print("  little over PRESENCE on this data -- which sharpens exactly what")
-        print("  your transformer has to justify.")
+        print("  your sequence model has to justify.")
     return 0
 
 

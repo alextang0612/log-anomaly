@@ -9,7 +9,7 @@
 > because my job right now is plugging existing AI models into things, and I want
 > to understand how they're actually built: the training, the data, the tradeoffs.
 
-**Status: in progress — week 6 of 16.** Data pipeline, evaluation harness,
+**Status: in progress — week 7 of 16.** Data pipeline, evaluation harness,
 classical baselines, the frontier-model baseline and a second dataset are
 complete. The project's own trained model is next. Everything reported below is
 reproducible from this repo.
@@ -216,7 +216,7 @@ Prompts are versioned in `prompts/` alongside the results each produced.
 | 1–2 | Data, parsing, baselines | ✅ complete |
 | 3–4 | Frontier-model cost baseline | ✅ complete |
 | 5 | BGL data + saturation check | ✅ complete — BGL is genuinely hard (trivial baseline F1 0.36) |
-| 6–9 | Train and ablate | |
+| 6–9 | Train and ablate | in progress — PR-AUC 0.90 vs 0.76 for TF-IDF on BGL |
 | 10–12 | Quantisation, profiling, throughput | |
 | 13–16 | Serve, deploy, write up | |
 
@@ -226,7 +226,7 @@ week, what was found, and what was decided.** Start there.
 Full plan: [`docs/roadmap-revised.md`](docs/roadmap-revised.md). Detailed
 findings per week: [week 1](docs/week1-findings.md),
 [week 2](docs/week2-findings.md), [week 3](docs/week3-findings.md),
-[week 4](docs/week4-findings.md), [week 5](docs/week5-findings.md).
+[week 4](docs/week4-findings.md), [week 5](docs/week5-findings.md), [week 6](docs/week6-findings.md).
 
 ---
 
