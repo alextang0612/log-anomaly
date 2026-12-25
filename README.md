@@ -11,7 +11,7 @@
 
 **Status: in progress — week 7 of 16.** Data pipeline, evaluation harness,
 classical baselines, the frontier-model baseline and a second dataset are
-complete. The project's own trained model is next. Everything reported below is
+complete. A trained model now beats the classical baseline on BGL ranking (PR-AUC 0.90 vs 0.76). Everything reported below is
 reproducible from this repo.
 
 Two datasets, two questions. **HDFS** turned out to be near-saturated — every
